@@ -1,8 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
 import { API_BASE_URL } from '../config';
 
 const API_URL = `${API_BASE_URL}/api/invoices`;
+
+const LOAD_ERROR = 'Could not load invoices. Make sure the backend server is running.';
+
+const fetchInvoiceRows = async () => {
+    const res = await axios.get(API_URL);
+    return Array.isArray(res.data) ? res.data : [];
+};
 
 const formatDate = (value) => (value ? new Date(value).toLocaleDateString() : '-');
 const formatDateTime = (value) => (value ? new Date(value).toLocaleString() : '-');
@@ -20,22 +27,43 @@ const InvoiceList = () => {
     const [selected, setSelected] = useState(null);
     const [detailLoading, setDetailLoading] = useState(false);
 
+    // Multi-select (checkbox) state, keyed by invoice id.
+    const [checkedIds, setCheckedIds] = useState(() => new Set());
+    const [bulkAction, setBulkAction] = useState(null); // 'download' | 'delete' | null
+    const selectAllRef = useRef(null);
+
+    // Manual refresh (Refresh button): show the loader, clear old errors, fetch.
     const loadInvoices = async () => {
         setIsLoading(true);
         setErrorMsg('');
         try {
-            const res = await axios.get(API_URL);
-            setInvoices(Array.isArray(res.data) ? res.data : []);
+            setInvoices(await fetchInvoiceRows());
         } catch (error) {
             console.error('Error loading invoices:', error);
-            setErrorMsg('Could not load invoices. Make sure the backend server is running.');
+            setErrorMsg(LOAD_ERROR);
         } finally {
             setIsLoading(false);
         }
     };
 
+    // Initial load. Initial state already shows the loader, so state is only
+    // set once the request settles (and not at all if we unmounted first).
     useEffect(() => {
-        loadInvoices();
+        let active = true;
+        fetchInvoiceRows()
+            .then((rows) => {
+                if (active) setInvoices(rows);
+            })
+            .catch((error) => {
+                console.error('Error loading invoices:', error);
+                if (active) setErrorMsg(LOAD_ERROR);
+            })
+            .finally(() => {
+                if (active) setIsLoading(false);
+            });
+        return () => {
+            active = false;
+        };
     }, []);
 
     const openDetails = async (invoice) => {
@@ -54,19 +82,23 @@ const InvoiceList = () => {
         }
     };
 
+    const downloadPdf = async (invoice) => {
+        const res = await axios.get(`${API_URL}/${invoice.id}/pdf`, { responseType: 'blob' });
+        const url = window.URL.createObjectURL(new Blob([res.data]));
+        const link = document.createElement('a');
+        link.href = url;
+        link.setAttribute('download', `invoice-${invoice.invoice_no || invoice.invoiceNo}.pdf`);
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.URL.revokeObjectURL(url);
+    };
+
     const handleDownload = async (invoice) => {
         setDownloadingId(invoice.id);
         setErrorMsg('');
         try {
-            const res = await axios.get(`${API_URL}/${invoice.id}/pdf`, { responseType: 'blob' });
-            const url = window.URL.createObjectURL(new Blob([res.data]));
-            const link = document.createElement('a');
-            link.href = url;
-            link.setAttribute('download', `invoice-${invoice.invoice_no || invoice.invoiceNo}.pdf`);
-            document.body.appendChild(link);
-            link.click();
-            link.remove();
-            window.URL.revokeObjectURL(url);
+            await downloadPdf(invoice);
         } catch (error) {
             console.error('Error downloading invoice:', error);
             setErrorMsg('Failed to download this invoice PDF. Please try again.');
@@ -83,6 +115,12 @@ const InvoiceList = () => {
         try {
             await axios.delete(`${API_URL}/${invoice.id}`);
             setInvoices((prev) => prev.filter((inv) => inv.id !== invoice.id));
+            setCheckedIds((prev) => {
+                if (!prev.has(invoice.id)) return prev;
+                const next = new Set(prev);
+                next.delete(invoice.id);
+                return next;
+            });
             if (selected && selected.id === invoice.id) setSelected(null);
         } catch (error) {
             console.error('Error deleting invoice:', error);
@@ -101,6 +139,76 @@ const InvoiceList = () => {
                 .some((field) => String(field).toLowerCase().includes(term))
         );
     }, [invoices, search]);
+
+    // "Select All" works on the rows currently visible (respects the search filter).
+    const visibleCheckedCount = filtered.filter((inv) => checkedIds.has(inv.id)).length;
+    const allVisibleChecked = filtered.length > 0 && visibleCheckedCount === filtered.length;
+    const someVisibleChecked = visibleCheckedCount > 0 && !allVisibleChecked;
+
+    useEffect(() => {
+        if (selectAllRef.current) selectAllRef.current.indeterminate = someVisibleChecked;
+    }, [someVisibleChecked]);
+
+    const toggleSelectAll = () => {
+        setCheckedIds((prev) => {
+            const next = new Set(prev);
+            filtered.forEach((inv) => (allVisibleChecked ? next.delete(inv.id) : next.add(inv.id)));
+            return next;
+        });
+    };
+
+    const toggleRow = (id) => {
+        setCheckedIds((prev) => {
+            const next = new Set(prev);
+            if (next.has(id)) next.delete(id);
+            else next.add(id);
+            return next;
+        });
+    };
+
+    // Only count ids that still exist (stale ids after a Refresh are ignored).
+    const checkedInvoices = invoices.filter((inv) => checkedIds.has(inv.id));
+
+    const handleBulkDownload = async () => {
+        if (checkedInvoices.length === 0) return;
+        setBulkAction('download');
+        setErrorMsg('');
+        const failed = [];
+        for (const inv of checkedInvoices) {
+            try {
+                await downloadPdf(inv);
+            } catch (error) {
+                console.error('Error downloading invoice:', error);
+                failed.push(inv.invoice_no);
+            }
+        }
+        if (failed.length) setErrorMsg(`Failed to download: ${failed.join(', ')}`);
+        setBulkAction(null);
+    };
+
+    const handleBulkDelete = async () => {
+        if (checkedInvoices.length === 0) return;
+        const count = checkedInvoices.length;
+        if (!window.confirm(`Delete ${count} selected invoice${count > 1 ? 's' : ''}? This cannot be undone.`)) return;
+        setBulkAction('delete');
+        setErrorMsg('');
+        const deleted = new Set();
+        const failed = [];
+        for (const inv of checkedInvoices) {
+            try {
+                await axios.delete(`${API_URL}/${inv.id}`);
+                deleted.add(inv.id);
+            } catch (error) {
+                console.error('Error deleting invoice:', error);
+                failed.push(inv.invoice_no);
+            }
+        }
+        setInvoices((prev) => prev.filter((inv) => !deleted.has(inv.id)));
+        setCheckedIds((prev) => new Set([...prev].filter((id) => !deleted.has(id))));
+        if (selected && deleted.has(selected.id)) setSelected(null);
+        if (failed.length) setErrorMsg(`Failed to delete: ${failed.join(', ')}`);
+        setBulkAction(null);
+    };
 
     return (
         <div className="bg-white shadow-xl rounded-lg p-8">
@@ -128,6 +236,38 @@ const InvoiceList = () => {
 
             {errorMsg && <div className="mb-4 text-red-500 font-semibold">{errorMsg}</div>}
 
+            {checkedInvoices.length > 0 && (
+                <div className="mb-4 flex flex-wrap items-center gap-3 rounded-md border border-red-200 bg-red-50 px-4 py-2 text-sm">
+                    <span className="font-medium text-gray-800">
+                        {checkedInvoices.length} selected
+                    </span>
+                    <button
+                        type="button"
+                        onClick={handleBulkDownload}
+                        disabled={bulkAction !== null}
+                        className="inline-flex items-center px-3 py-1.5 rounded-md text-sm font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-60"
+                    >
+                        {bulkAction === 'download' ? 'Preparing...' : 'Download Selected'}
+                    </button>
+                    <button
+                        type="button"
+                        onClick={handleBulkDelete}
+                        disabled={bulkAction !== null}
+                        className="inline-flex items-center px-3 py-1.5 rounded-md text-sm font-medium text-red-700 border border-red-300 bg-white hover:bg-red-50 disabled:opacity-60"
+                    >
+                        {bulkAction === 'delete' ? 'Deleting...' : 'Delete Selected'}
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => setCheckedIds(new Set())}
+                        disabled={bulkAction !== null}
+                        className="text-sm text-gray-600 hover:underline disabled:opacity-60"
+                    >
+                        Clear selection
+                    </button>
+                </div>
+            )}
+
             {isLoading ? (
                 <div className="py-12 text-center text-gray-500">Loading invoices...</div>
             ) : filtered.length === 0 ? (
@@ -139,6 +279,17 @@ const InvoiceList = () => {
                     <table className="min-w-full divide-y divide-gray-200 text-sm">
                         <thead className="bg-gray-50">
                             <tr>
+                                <th className="w-10 pl-4 pr-2 py-3 text-left">
+                                    <input
+                                        type="checkbox"
+                                        id="selectAllInvoices"
+                                        ref={selectAllRef}
+                                        checked={allVisibleChecked}
+                                        onChange={toggleSelectAll}
+                                        aria-label="Select all invoices"
+                                        className="h-4 w-4 cursor-pointer accent-red-600 align-middle"
+                                    />
+                                </th>
                                 <th className="px-4 py-3 text-left font-semibold text-gray-600">Invoice No.</th>
                                 <th className="px-4 py-3 text-left font-semibold text-gray-600">Invoice Date</th>
                                 <th className="px-4 py-3 text-left font-semibold text-gray-600">Driver</th>
@@ -154,8 +305,18 @@ const InvoiceList = () => {
                                 <tr
                                     key={inv.id}
                                     onClick={() => openDetails(inv)}
-                                    className="hover:bg-gray-50 cursor-pointer"
+                                    className={`cursor-pointer ${checkedIds.has(inv.id) ? 'bg-red-50/60 hover:bg-red-50' : 'hover:bg-gray-50'}`}
                                 >
+                                    <td className="w-10 pl-4 pr-2 py-3" onClick={(e) => e.stopPropagation()}>
+                                        <input
+                                            type="checkbox"
+                                            className="invoice-row-checkbox h-4 w-4 cursor-pointer accent-red-600 align-middle"
+                                            value={inv.id}
+                                            checked={checkedIds.has(inv.id)}
+                                            onChange={() => toggleRow(inv.id)}
+                                            aria-label={`Select invoice ${inv.invoice_no}`}
+                                        />
+                                    </td>
                                     <td className="px-4 py-3 font-medium text-gray-900">{inv.invoice_no}</td>
                                     <td className="px-4 py-3 text-gray-700">{formatDate(inv.invoice_date)}</td>
                                     <td className="px-4 py-3 text-gray-700">{inv.driver_name || '-'}</td>
